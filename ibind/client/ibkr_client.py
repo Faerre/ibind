@@ -54,6 +54,7 @@ class IbkrClient(RestClient, AccountsMixin, ContractMixin, MarketdataMixin, Orde
         auto_register_shutdown: bool = var.IBIND_AUTO_REGISTER_SHUTDOWN,
         log_responses: bool = var.IBIND_LOG_RESPONSES,
         use_oauth: bool = var.IBIND_USE_OAUTH,
+        use_existing_oauth: bool = var.IBIND_INIT_EXISTING_OAUTH,
         oauth_config: 'OAuthConfig' = None,
     ) -> None:
         """
@@ -78,12 +79,17 @@ class IbkrClient(RestClient, AccountsMixin, ContractMixin, MarketdataMixin, Orde
         """
         self._tickler: Optional[Tickler] = None
         self._use_oauth = use_oauth
+        self._use_existing_oauth = use_existing_oauth # <-- new
 
         if self._use_oauth:
             from ibind.oauth.oauth1a import OAuth1aConfig
-
             # cast to OAuth1aConfig for type checking, since currently 1.0a is the only version used
-            self.oauth_config = cast(OAuth1aConfig, oauth_config) if oauth_config is not None else OAuth1aConfig()
+            if oauth_config is not None:
+                self.oauth_config = cast(OAuth1aConfig, oauth_config) 
+                self.oauth_config.use_existing_oauth = self._use_existing_oauth
+            else:
+                self.oauth_config = OAuth1aConfig(use_existing_oauth=self._use_existing_oauth)
+
             url = url if url is not None and self.oauth_config.oauth_rest_url is None else self.oauth_config.oauth_rest_url
 
         if url is None:
@@ -99,13 +105,10 @@ class IbkrClient(RestClient, AccountsMixin, ContractMixin, MarketdataMixin, Orde
             max_retries=max_retries,
             use_session=use_session,
             auto_register_shutdown=auto_register_shutdown,
-            log_responses=log_responses,
         )
 
         self.logger.info('#################')
-        self.logger.info(
-            f'New IbkrClient(base_url={self.base_url!r}, account_id={self.account_id!r}, ssl={self.cacert!r}, timeout={self._timeout}, max_retries={self._max_retries}, use_oauth={self._use_oauth})'
-        )
+        self.logger.info(f'New IbkrClient(base_url={self.base_url!r}, account_id={self.account_id!r}, ssl={self.cacert!r}, timeout={self._timeout}, max_retries={self._max_retries}, use_oauth={self._use_oauth})')
 
         if self._use_oauth:
             self.oauth_config.verify_config()
@@ -114,6 +117,8 @@ class IbkrClient(RestClient, AccountsMixin, ContractMixin, MarketdataMixin, Orde
                 self.oauth_init(
                     maintain_oauth=self.oauth_config.maintain_oauth,
                     init_brokerage_session=self.oauth_config.init_brokerage_session,
+                    # --- ДОБАВИТЬ ПЕРЕДАЧУ ФЛАГА ---
+                    use_existing_oauth=self._use_existing_oauth 
                 )
 
     def _make_logger(self):
@@ -160,7 +165,15 @@ class IbkrClient(RestClient, AccountsMixin, ContractMixin, MarketdataMixin, Orde
             self, self.oauth_config
         )
 
-    def oauth_init(self, maintain_oauth: bool, init_brokerage_session: bool):
+        return self.live_session_token, self.live_session_token_expires_ms, self.live_session_token_signature
+
+
+    def oauth_init(
+            self,
+            maintain_oauth: bool,
+            init_brokerage_session: bool,
+            use_existing_oauth: bool = False,
+    ):
         """
         Initializes the OAuth authentication flow for the IBKR API.
 
@@ -192,20 +205,46 @@ class IbkrClient(RestClient, AccountsMixin, ContractMixin, MarketdataMixin, Orde
         if importlib.util.find_spec('Crypto') is None:
             raise ImportError('Installation lacks OAuth support. Please install by using `pip install ibind[oauth]`')
 
-        # get live session token for OAuth authentication
-        self.generate_live_session_token()
+        #New#
+        # --- НАЧАЛО ГЛАВНОГО ИЗМЕНЕНИЯ ---
+        if use_existing_oauth:
+            # РЕЖИМ Б: ВОССТАНОВЛЕНИЕ СЕССИИ
+            _LOGGER.info(f'{self}: Restoring existing OAuth session from config.')
+            
+            # Загружаем LST прямо из конфига
+            self.live_session_token = self.oauth_config.live_session_token
+            
+            # (Опционально) Можно также загрузить signature и expires_ms,
+            # если вы их тоже сохраняете в OAuth1aConfig
+            self.live_session_token_expires_ms = getattr(self.oauth_config, 'live_session_token_expires_ms', None)
+            self.live_session_token_signature = getattr(self.oauth_config, 'live_session_token_signature', None)
 
-        # validate the live session token once
-        from ibind.oauth.oauth1a import validate_live_session_token
+            if not self.live_session_token:
+                raise ValueError(
+                    "use_existing_oauth=True, but 'live_session_token' "
+                    "is missing from OAuth1aConfig."
+                )
+            _LOGGER.info(f'{self}: Successfully loaded existing live_session_token.')
 
-        success = validate_live_session_token(
-            live_session_token=self.live_session_token,
-            live_session_token_signature=self.live_session_token_signature,
-            consumer_key=self.oauth_config.consumer_key,
-        )
-        if not success:
-            raise RuntimeError('Live session token validation failed.')
+        else:
+            # РЕЖИМ А: НОВАЯ СЕССИЯ (Оригинальный код)
+            _LOGGER.info(f'{self}: Generating new live session token.')
+            
+            # get live session token for OAuth authentication
+            self.generate_live_session_token() # <--- Вызов Пайплайна А
 
+            # validate the live session token once
+            from ibind.oauth.oauth1a import validate_live_session_token
+            success = validate_live_session_token(
+                live_session_token=self.live_session_token,
+                live_session_token_signature=self.live_session_token_signature,
+                consumer_key=self.oauth_config.consumer_key
+            )
+            if not success:
+                raise RuntimeError("Live session token validation failed.")
+        # --- КОНЕЦ ГЛАВНОГО ИЗМЕНЕНИЯ ---
+
+        # Общая логика для обоих режимов
         if maintain_oauth:
             self.start_tickler()
 
@@ -291,16 +330,21 @@ class IbkrClient(RestClient, AccountsMixin, ContractMixin, MarketdataMixin, Orde
             self.oauth_init(
                 maintain_oauth=self.oauth_config.maintain_oauth,
                 init_brokerage_session=self.oauth_config.init_brokerage_session,
+                use_existing_oauth=False
             )
         except ExternalBrokerError as e:
             if "Failed to resolve 'api.ibkr.com'" in str(e):
                 _LOGGER.error('Connection to IBKR servers failed during reauthentication. Check internet connection between IBind and \'api.ibkr.com\'')
+                return False
             elif 'An attempt was made to access a socket in a way forbidden by its access permissions' in str(e):
                 _LOGGER.error('Connection to IBKR servers blocked during reauthentication. Check that nothing is blocking connectivity of the application')
+                return False
             elif e.status_code == 410 and 'gone' in str(e):
                 _LOGGER.error(f'OAuth 410 gone: recreate a new live session token, or try a different server, eg. "1.api.ibkr.com", "2.api.ibkr.com", etc.')
+                return False
             else:
                 _LOGGER.error(f'Unknown error checking IBKR connection during reauthentication: {exception_to_string(e)}')
+                return False
         except Exception as e: # pragma: no cover
             _LOGGER.error(f'Error reauthenticating OAuth during reauthentication: {exception_to_string(e)}')
         return False

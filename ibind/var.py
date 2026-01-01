@@ -110,6 +110,9 @@ IBIND_USE_OAUTH = to_bool(os.environ.get('IBIND_USE_OAUTH', False))
 IBIND_INIT_OAUTH = to_bool(os.environ.get('IBIND_INIT_OAUTH', True))
 """ Whether OAuth should be automatically initialised. """
 
+IBIND_INIT_EXISTING_OAUTH = to_bool(os.environ.get('IBIND_INIT_OAUTH', False))
+""" Whether OAuth should be automatically initialised by imported live token session. """
+
 IBIND_INIT_BROKERAGE_SESSION = to_bool(os.environ.get('IBIND_INIT_BROKERAGE_SESSION', True))
 """ Whether initialize_brokerage_session should be called automatically on startup. """
 
